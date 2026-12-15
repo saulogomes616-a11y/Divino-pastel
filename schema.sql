@@ -322,3 +322,79 @@ begin
 end $$;
 revoke execute on function public.set_order_status(uuid,text,text,text), public.create_order(jsonb) from public, anon;
 grant execute on function public.set_order_status(uuid,text,text,text), public.create_order(jsonb) to authenticated;
+
+
+-- ===== Migração 4 (aplicada): pedido vinculado ao cliente =====
+create or replace function public.create_order(p jsonb) returns int
+language plpgsql security definer set search_path = public as $$
+declare e uuid := private.est_id(); n int; oid uuid := gen_random_uuid(); it jsonb; iid uuid;
+        cid uuid := nullif(p->>'customer_id','')::uuid;
+begin
+  if private.my_role() not in ('admin','atendente') then raise exception 'sem permissão'; end if;
+  if jsonb_array_length(coalesce(p->'items','[]')) = 0 then raise exception 'pedido sem itens'; end if;
+  if cid is not null and not exists (select 1 from customers where id = cid and establishment_id = e) then
+    raise exception 'cliente inválido'; end if;
+  insert into order_counters(establishment_id) values (e) on conflict do nothing;
+  update order_counters set last_number = last_number + 1 where establishment_id = e returning last_number into n;
+  insert into orders(id, establishment_id, number, customer_id, customer_name, channel, service_type, status, operator_name, created_by, updated_by)
+  values (oid, e, n, cid, p->>'name', p->>'channel', p->>'type', 'novo', p->>'operator', auth.uid(), auth.uid());
+  if coalesce(p->>'phone','') <> '' or coalesce(p->>'address','') <> '' then
+    insert into order_contacts values (oid, e, p->>'phone', p->>'address');
+  end if;
+  for it in select value from jsonb_array_elements(p->'items') loop
+    iid := gen_random_uuid();
+    insert into order_items(id, establishment_id, order_id, product_name, quantity, removed_ingredients, extras, substitution, notes)
+    values (iid, e, oid, it->>'name', (it->>'qty')::int,
+            coalesce(array(select jsonb_array_elements_text(coalesce(it->'removed','[]'::jsonb))), '{}'),
+            coalesce(it->'extras','[]'::jsonb), nullif(it->'sub','null'::jsonb), it->>'obs');
+    insert into order_item_prices values (iid, e, (it->>'unit')::numeric, coalesce((it->>'extras_total')::numeric,0), coalesce((it->>'sub_price')::numeric,0));
+  end loop;
+  insert into order_financials values (oid, e, (p->>'subtotal')::numeric, (p->>'discount')::numeric, (p->>'fee')::numeric, (p->>'total')::numeric, p->>'pay', p->>'payS', coalesce(p->'promos','[]'::jsonb));
+  insert into order_status_log(establishment_id, order_id, status, changed_by, operator_name) values (e, oid, 'novo', auth.uid(), p->>'operator');
+  return n;
+end $$;
+
+
+-- ===== Migração 5 (aplicada): numeração diária por estabelecimento (fuso America/Bahia) =====
+alter table orders add column order_day date, add column daily_number int;
+update orders set order_day = (created_at at time zone 'America/Bahia')::date where order_day is null;
+create unique index orders_daily_uq on orders (establishment_id, order_day, daily_number) where daily_number is not null;
+create table order_day_counters (
+  establishment_id uuid not null references establishments(id),
+  day date not null,
+  last_number int not null default 0,
+  primary key (establishment_id, day)
+);
+alter table order_day_counters enable row level security;  -- sem políticas: só create_order acessa
+create or replace function public.create_order(p jsonb) returns int
+language plpgsql security definer set search_path = public as $$
+declare e uuid := private.est_id(); n int; dn int; d date := (now() at time zone 'America/Bahia')::date;
+        oid uuid := gen_random_uuid(); it jsonb; iid uuid;
+        cid uuid := nullif(p->>'customer_id','')::uuid;
+begin
+  if private.my_role() not in ('admin','atendente') then raise exception 'sem permissão'; end if;
+  if jsonb_array_length(coalesce(p->'items','[]')) = 0 then raise exception 'pedido sem itens'; end if;
+  if cid is not null and not exists (select 1 from customers where id = cid and establishment_id = e) then
+    raise exception 'cliente inválido'; end if;
+  insert into order_counters(establishment_id) values (e) on conflict do nothing;
+  update order_counters set last_number = last_number + 1 where establishment_id = e returning last_number into n;
+  insert into order_day_counters(establishment_id, day, last_number) values (e, d, 1)
+    on conflict (establishment_id, day) do update set last_number = order_day_counters.last_number + 1
+    returning last_number into dn;
+  insert into orders(id, establishment_id, number, order_day, daily_number, customer_id, customer_name, channel, service_type, status, operator_name, created_by, updated_by)
+  values (oid, e, n, d, dn, cid, p->>'name', p->>'channel', p->>'type', 'novo', p->>'operator', auth.uid(), auth.uid());
+  if coalesce(p->>'phone','') <> '' or coalesce(p->>'address','') <> '' then
+    insert into order_contacts values (oid, e, p->>'phone', p->>'address');
+  end if;
+  for it in select value from jsonb_array_elements(p->'items') loop
+    iid := gen_random_uuid();
+    insert into order_items(id, establishment_id, order_id, product_name, quantity, removed_ingredients, extras, substitution, notes)
+    values (iid, e, oid, it->>'name', (it->>'qty')::int,
+            coalesce(array(select jsonb_array_elements_text(coalesce(it->'removed','[]'::jsonb))), '{}'),
+            coalesce(it->'extras','[]'::jsonb), nullif(it->'sub','null'::jsonb), it->>'obs');
+    insert into order_item_prices values (iid, e, (it->>'unit')::numeric, coalesce((it->>'extras_total')::numeric,0), coalesce((it->>'sub_price')::numeric,0));
+  end loop;
+  insert into order_financials values (oid, e, (p->>'subtotal')::numeric, (p->>'discount')::numeric, (p->>'fee')::numeric, (p->>'total')::numeric, p->>'pay', p->>'payS', coalesce(p->'promos','[]'::jsonb));
+  insert into order_status_log(establishment_id, order_id, status, changed_by, operator_name) values (e, oid, 'novo', auth.uid(), p->>'operator');
+  return dn;
+end $$;
