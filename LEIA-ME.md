@@ -41,3 +41,8 @@ Depois de publicar uma versão nova, feche e abra o app instalado (ou puxe para 
 ## O que está sincronizado e o que ainda é local
 - **No Supabase:** pedidos, itens, valores, contato, status, pagamento e histórico.
 - **Ainda só em cada aparelho (localStorage):** clientes, cardápio/preços/estoque, ingredientes, promoções, configurações e a lista de operadores. A migração desses dados é a próxima etapa.
+
+## Expediente e arquivamento (versão atual)
+- **Expediente:** o administrador ou o balcão abre e encerra manualmente, em *Expediente*. Sem expediente aberto o banco recusa novos pedidos. Ao encerrar, o resumo (pedidos, concluídos, cancelados, vendido, recebido, pendente, ticket médio e valores por forma de pagamento) fica guardado.
+- **Arquivar pedido:** só o administrador, em Histórico → abrir o pedido → *Arquivar pedido…* (exige motivo e confirmação). O pedido sai do histórico normal, dos relatórios e do resumo do expediente, mas continua no banco e pode ser restaurado em *Mostrar pedidos arquivados*. Pedidos em andamento não podem ser arquivados.
+- A API não permite mais apagar pedidos: só criar e atualizar. Mudanças de arquivamento ficam no histórico do pedido.
